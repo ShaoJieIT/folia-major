@@ -1,0 +1,99 @@
+name: Build Folia iOS IPA (unsigned)
+
+# Folia iOS 壳构建：产出**未签名 IPA**。
+# 推到自己 fork 后，在 Actions 手动触发，下载 IPA 到本机，
+# 再用 AltStore / Sideloadly 配合免费 Apple ID 签名安装（7 天过期）。
+#
+# 无签名理由：免费 Apple ID 无法在 CI 里生成 .p12 + Provisioning Profile，
+# 故 CI 只负责编译打包，签名交给本机工具。
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'App 加载地址（留空用默认 folia.nianlunjia.top）'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Configure remote server URL (optional)
+        if: ${{ inputs.server_url != '' }}
+        run: |
+          echo "设置 server.url = ${{ inputs.server_url }}"
+          node -e "
+          const fs=require('fs');
+          const p='capacitor.config.ts';
+          let s=fs.readFileSync(p,'utf8');
+          s=s.replace(/url:\s*'[^']*'/, \"url: '${{ inputs.server_url }}'\");
+          fs.writeFileSync(p,s);
+          "
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Regenerate apple-touch-icon 180x180
+        run: |
+          node -e "
+          const sharp=require('sharp');
+          const fs=require('fs');
+          const svg=fs.readFileSync('public/icon.svg');
+          (async()=>{
+            await sharp(svg,{density:512}).resize(180,180).flatten({background:'#000000'}).png().toFile('dist/apple-touch-icon.png');
+            const p='dist/index.html';
+            let s=fs.readFileSync(p,'utf8');
+            s=s.replace(/(<link rel=\"apple-touch-icon\"[^>]*href=\")[^\"]*(\"[^>]*>)/g,(m,a,b)=>a+'/apple-touch-icon.png'+b);
+            fs.writeFileSync(p,s);
+            console.log('apple-touch-icon ready');
+          })().catch(e=>{console.error(e);process.exit(1)});
+          "
+
+      - name: Sync Capacitor iOS
+        run: npx cap sync ios
+
+      - name: Build unsigned .app
+        run: |
+          cd ios/App
+          # 关闭签名，CI 只产出可用于侧载的未签名包
+          xcodebuild -project App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            clean archive
+
+      - name: Pack unsigned IPA
+        run: |
+          set -e
+          APP="$RUNNER_TEMP/App.xcarchive/Products/Applications/App.app"
+          test -d "$APP" || { echo " .app not found"; exit 1; }
+          STAGE="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/App.app"
+          cd "$STAGE"
+          zip -q -r "$RUNNER_TEMP/folia-unsigned.ipa" Payload
+          ls -lh "$RUNNER_TEMP/folia-unsigned.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: folia-ios-unsigned
+          path: ${{ runner.temp }}/folia-unsigned.ipa
+          retention-days: 30
